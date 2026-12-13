@@ -158,7 +158,8 @@ function Man2({
     let focusNode: any = null
     clone.traverse((o: any) => {
       if (o.isMesh) {
-        o.castShadow = true
+        // 贴在皮肤上的贴纸不投影，避免出现「浮起」的接触阴影
+        o.castShadow = !/^sticker/i.test(o.name || '')
         o.receiveShadow = true
       }
       if (o.isCamera) glbCam = o
