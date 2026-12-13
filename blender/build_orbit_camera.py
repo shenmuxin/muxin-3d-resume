@@ -11,8 +11,10 @@ so the export must keep cameras + animations on.
 
 What it does
   1. remove old focus-* empties / old CameraAction
-  2. measure the bust, place 7 focus anchors (focus-start, focus-1..5, focus-works)
-  3. bake a 350-frame 360° orbit for the glb Camera (CameraAction, 24 fps)
+  2. stick placeholder sticker cards on both cheeks (sticker-R1…L3)
+  3. put every focus anchor (focus-start, focus-1..5, focus-works) on a sticker,
+     so the app's depth-of-field always focuses on a sticker / the face
+  4. bake a 350-frame orbit for the glb Camera (CameraAction, 24 fps)
   4. save blender/Muxin_resume.blend and export web/public/models/me.glb
      with cameras + animation (the two things the previous export dropped)
 """
@@ -20,7 +22,7 @@ import bpy
 import math
 import os
 import sys
-from mathutils import Vector
+from mathutils import Vector, Quaternion
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLEND_OUT = os.path.join(ROOT, "blender", "Muxin_resume.blend")
@@ -39,22 +41,39 @@ WORKS_HOLD = 300  # works pull-back finishes here, then lateral drift to TOTAL_F
 DECIMATE_RATIO = 0.25   # 1.0 = keep original mesh
 TEXTURE_MAX = 1024      # longest edge of exported textures
 
+# ---- placeholder stickers on both cheeks --------------------------------
+# Flat cards stuck on the skin; each camera station focuses on one of them.
+STICKER_TEXTURE = os.path.join(ROOT, "blender", "stickers", "placeholder.png")
+STICKER_SIZE = 0.065      # plane edge in Blender units (head is ~0.5 wide)
+STICKER_OFFSET = 0.015    # lift off the skin so it never clips
+STICKER_SPECS = [
+    # key     x      z     size   roll(deg)
+    ("R1",  0.100, 0.470, 1.00,  -12.0),
+    ("R2",  0.190, 0.415, 0.94,   18.0),
+    ("R3",  0.135, 0.345, 0.88,  -30.0),
+    ("L1", -0.100, 0.470, 1.00,   12.0),
+    ("L2", -0.190, 0.415, 0.94,  -18.0),
+    ("L3", -0.135, 0.345, 0.88,   30.0),
+]
+
 # ---- camera choreography -------------------------------------------------
 # angle: degrees around the bust measured from the front (-Y), + = toward +X
 # r: orbit radius (bust is ~1.9 tall, 1.8 wide)
-# dz: camera height above the aim point
-# aim_z: what the camera looks at (face / chest), also where DoF focuses
+# dz: camera height above the framing target
 # shift: camera-space lateral aim offset -> pushes the subject left of centre
 #        (leaves room for the resume timeline on the right)
+# aim_dz: framing offset below the focus sticker (hero needs the face higher)
+# sticker: which cheek sticker this station's DoF focuses on
+# bokeh / range: per-anchor DoF strength and in-focus range (glb units)
 POSES = [
-    # name          angle   r     dz    aim_z  shift
-    ("focus-start", -12.0, 4.25, 0.02, 0.45, 0.00),
-    ("focus-1",      38.0, 3.60, 0.10, 0.58, 0.22),
-    ("focus-2",      86.0, 3.40, 0.02, 0.60, 0.22),
-    ("focus-3",     148.0, 3.70, 0.12, 0.62, 0.22),
-    ("focus-4",     238.0, 3.40, 0.04, 0.58, 0.22),
-    ("focus-5",     318.0, 3.55, 0.10, 0.60, 0.22),
-    ("focus-works", 360.0, 3.90, 0.02, 0.58, 0.00),
+    # name          angle    r    dz   shift  aim_dz  sticker bokeh range
+    ("focus-start", -12.0, 4.25, 0.02, 0.00, -0.18, "R1", 2.2, 0.75),
+    ("focus-1",      78.0, 3.35, 0.04, 0.06,  0.00, "R2", 2.6, 0.50),
+    ("focus-2",      38.0, 3.55, 0.10, 0.06,  0.00, "R2", 2.6, 0.50),
+    ("focus-3",       5.0, 3.50, 0.08, 0.06,  0.00, "R1", 2.6, 0.50),
+    ("focus-4",     -40.0, 3.45, 0.06, 0.06,  0.00, "L1", 2.6, 0.50),
+    ("focus-5",     -80.0, 3.45, 0.04, 0.06,  0.00, "L2", 2.6, 0.50),
+    ("focus-works",   0.0, 3.90, 0.02, 0.00, -0.05, "R1", 2.2, 0.70),
 ]
 WORKS_DRIFT = 1.10  # world +X drift while the works gallery slides in
 
@@ -102,6 +121,11 @@ def clean_old():
         if o.type == 'EMPTY' and o.name.startswith("focus"):
             bpy.data.objects.remove(o, do_unlink=True)
 
+    # stickers from a previous run
+    for o in list(bpy.data.objects):
+        if o.name.lower().startswith("sticker"):
+            bpy.data.objects.remove(o, do_unlink=True)
+
     cam = bpy.data.objects.get("Camera")
     if cam:
         if cam.animation_data:
@@ -115,27 +139,105 @@ def clean_old():
     return cam
 
 
-def create_focus_empties():
+def create_stickers():
+    """Stick flat placeholder cards onto both cheeks (raycast the skin)."""
+    img = bpy.data.images.load(STICKER_TEXTURE, check_existing=True)
+    img.colorspace_settings.name = 'sRGB'
+
+    mat = bpy.data.materials.get("StickerPlaceholder")
+    if not mat:
+        mat = bpy.data.materials.new("StickerPlaceholder")
+        mat.use_nodes = True
+        nt = mat.node_tree
+        # node names are localized (Blender may run in Chinese), so find by type
+        bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        if bsdf is None:
+            bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+            out = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None)
+            if out is not None:
+                nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        tex.interpolation = 'Linear'
+        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+        bsdf.inputs["Roughness"].default_value = 0.8
+        mat.blend_method = 'CLIP'          # -> glTF alphaMode MASK
+        mat.alpha_threshold = 0.5
+        mat.use_backface_culling = False
+
+    model = None
+    for o in bpy.context.scene.objects:
+        if o.type == 'MESH' and not o.name.lower().startswith("sticker"):
+            model = o
+            break
+    if model is None:
+        raise RuntimeError("no model mesh to stick stickers onto")
+    dg = bpy.context.evaluated_depsgraph_get()
+
+    stickers = {}
+    for key, x, z, size_mul, roll in STICKER_SPECS:
+        hit, loc, nrm, _ = model.ray_cast(
+            Vector((x, -1.0, z)), Vector((0.0, 1.0, 0.0)), distance=2.0, depsgraph=dg
+        )
+        if not hit:
+            loc = Vector((x, -0.4, z))
+            nrm = Vector((0.0, -1.0, 0.0))
+        nrm = nrm.normalized()
+        size = STICKER_SIZE * size_mul
+
+        name = f"sticker-{key}"
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(
+            [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)],
+            [],
+            [(0, 1, 2, 3)],
+        )
+        mesh.update()
+        uvl = mesh.uv_layers.new(name="UVMap")
+        for li, uv in enumerate([(0, 0), (1, 0), (1, 1), (0, 1)]):
+            uvl.data[li].uv = uv
+
+        obj = bpy.data.objects.new(name, mesh)
+        obj.data.materials.append(mat)
+        bpy.context.scene.collection.objects.link(obj)
+        obj.location = loc + nrm * STICKER_OFFSET
+        obj.rotation_mode = 'QUATERNION'
+        obj.rotation_quaternion = nrm.to_track_quat('Z', 'Y') @ Quaternion(
+            (0, 0, 1), math.radians(roll)
+        )
+        obj.scale = (size, size, size)
+        obj["is_sticker"] = True
+        stickers[key] = {"obj": obj, "pos": obj.location.copy(), "normal": nrm}
+        log(f"sticker {key}: surface=({loc.x:.3f},{loc.y:.3f},{loc.z:.3f}) size={size:.3f}")
+    return stickers
+
+
+def create_focus_empties(stickers):
     col = bpy.data.collections.get("FocusPoints")
     if not col:
         col = bpy.data.collections.new("FocusPoints")
         bpy.context.scene.collection.children.link(col)
     objs = {}
-    for name, angle, r, dz, aim_z, shift in POSES:
+    for name, angle, r, dz, shift, aim_dz, key, bokeh, focus_range in POSES:
         o = bpy.data.objects.new(name, None)
         o.empty_display_type = 'PLAIN_AXES'
         o.empty_display_size = 0.12
         col.objects.link(o)
-        # anchor sits on the model axis, at the point the camera focuses on
-        o.location = (0.0, 0.0, aim_z)
+        # anchor sits exactly on this station's sticker: DoF focuses there
+        o.location = stickers[key]["pos"]
+        # per-anchor DoF (exported as glTF extras, read by Scene.tsx)
+        o["dofBokeh"] = bokeh
+        o["dofFocusRange"] = focus_range
+        o["dofEnabled"] = True
         objs[name] = o
     return objs
 
 
-def pose_camera(name, angle_deg, r, dz, aim_z, shift):
+def pose_camera(anchor, angle_deg, r, dz, shift, aim_dz):
     """Return (position, quaternion) for one pose. Model faces -Y."""
     a = math.radians(angle_deg)
-    target = Vector((0.0, 0.0, aim_z))
+    target = anchor + Vector((0.0, 0.0, aim_dz))
     pos = target + Vector((r * math.sin(a), -r * math.cos(a), dz))
     forward = (target - pos).normalized()
     up = Vector((0.0, 0.0, 1.0))
@@ -148,7 +250,7 @@ def pose_camera(name, angle_deg, r, dz, aim_z, shift):
     return pos, quat
 
 
-def bake_camera(cam):
+def bake_camera(cam, stickers):
     scene = bpy.context.scene
     scene.render.fps = FPS
     scene.frame_start = 0
@@ -160,7 +262,9 @@ def bake_camera(cam):
     cam.rotation_mode = 'QUATERNION'
     cam.animation_data_clear()
 
-    poses = [pose_camera(*p) for p in POSES]
+    poses = [
+        pose_camera(stickers[p[6]]["pos"], p[1], p[2], p[3], p[4], p[5]) for p in POSES
+    ]
 
     def sample(frame):
         """Analytic pose at a (float) frame."""
@@ -264,7 +368,7 @@ def export_glb(path):
         export_frame_range=False,
         export_optimize_animation_size=False,
         export_lights=False,
-        export_extras=False,
+        export_extras=True,             # dofBokeh / dofFocusRange on the focus anchors
         export_image_format='WEBP',
         export_image_quality=85,
         export_image_add_webp=False,
@@ -287,8 +391,9 @@ def main():
         cam = bpy.data.objects.new("Camera", data)
         bpy.context.scene.collection.objects.link(cam)
 
-    create_focus_empties()
-    bake_camera(cam)
+    stickers = create_stickers()
+    create_focus_empties(stickers)
+    bake_camera(cam, stickers)
     decimate_meshes(DECIMATE_RATIO)
     optimize_images()
 
