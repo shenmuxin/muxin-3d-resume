@@ -38,22 +38,22 @@ WORKS_HOLD = 300  # works pull-back finishes here, then lateral drift to TOTAL_F
 # ---- web payload budget --------------------------------------------------
 # GitHub Pages is slow from mainland China (~40 KB/s in testing), so keep the
 # glb small: decimate the ~290k-vert bust and cap textures at 1K.
-DECIMATE_RATIO = 0.25   # 1.0 = keep original mesh
+DECIMATE_RATIO = 1.0    # keep the original mesh untouched (no seams/cracks)
 TEXTURE_MAX = 1024      # longest edge of exported textures
 
 # ---- placeholder stickers on both cheeks --------------------------------
 # Flat cards stuck on the skin; each camera station focuses on one of them.
 STICKER_TEXTURE = os.path.join(ROOT, "blender", "stickers", "placeholder.png")
-STICKER_SIZE = 0.065      # plane edge in Blender units (head is ~0.5 wide)
-STICKER_OFFSET = 0.015    # lift off the skin so it never clips
+STICKER_SIZE = 0.062      # plane edge in Blender units (head is ~0.5 wide)
+STICKER_OFFSET = 0.004    # 4 mm off the skin: glued on, no clipping
 STICKER_SPECS = [
     # key     x      z     size   roll(deg)
-    ("R1",  0.100, 0.470, 1.00,  -12.0),
-    ("R2",  0.190, 0.415, 0.94,   18.0),
-    ("R3",  0.135, 0.345, 0.88,  -30.0),
-    ("L1", -0.100, 0.470, 1.00,   12.0),
-    ("L2", -0.190, 0.415, 0.94,  -18.0),
-    ("L3", -0.135, 0.345, 0.88,   30.0),
+    ("R1",  0.128, 0.405, 1.00,  -12.0),
+    ("R2",  0.182, 0.380, 0.94,   18.0),
+    ("R3",  0.150, 0.350, 0.88,  -28.0),
+    ("L1", -0.128, 0.405, 1.00,   12.0),
+    ("L2", -0.182, 0.380, 0.94,  -18.0),
+    ("L3", -0.150, 0.350, 0.88,   28.0),
 ]
 
 # ---- camera choreography -------------------------------------------------
@@ -62,18 +62,18 @@ STICKER_SPECS = [
 # dz: camera height above the framing target
 # shift: camera-space lateral aim offset -> pushes the subject left of centre
 #        (leaves room for the resume timeline on the right)
-# aim_dz: framing offset below the focus sticker (hero needs the face higher)
+# aim_z: world height the camera looks at (keeps the model upright and framed)
 # sticker: which cheek sticker this station's DoF focuses on
 # bokeh / range: per-anchor DoF strength and in-focus range (glb units)
 POSES = [
-    # name          angle    r    dz   shift  aim_dz  sticker bokeh range
-    ("focus-start", -12.0, 4.25, 0.02, 0.00, -0.18, "R1", 2.2, 0.75),
-    ("focus-1",      78.0, 3.35, 0.04, 0.06,  0.00, "R2", 2.6, 0.50),
-    ("focus-2",      38.0, 3.55, 0.10, 0.06,  0.00, "R2", 2.6, 0.50),
-    ("focus-3",       5.0, 3.50, 0.08, 0.06,  0.00, "R1", 2.6, 0.50),
-    ("focus-4",     -40.0, 3.45, 0.06, 0.06,  0.00, "L1", 2.6, 0.50),
-    ("focus-5",     -80.0, 3.45, 0.04, 0.06,  0.00, "L2", 2.6, 0.50),
-    ("focus-works",   0.0, 3.90, 0.02, 0.00, -0.05, "R1", 2.2, 0.70),
+    # name          angle    r    dz   shift  aim_z  sticker bokeh range
+    ("focus-start", -12.0, 4.25, 0.02, 0.00, 0.46, "R1", 2.2, 0.75),
+    ("focus-1",      78.0, 3.55, 0.04, 0.06, 0.44, "R2", 2.6, 0.50),
+    ("focus-2",      38.0, 3.60, 0.10, 0.06, 0.45, "R2", 2.6, 0.50),
+    ("focus-3",       5.0, 3.55, 0.08, 0.06, 0.45, "R1", 2.6, 0.50),
+    ("focus-4",     -40.0, 3.55, 0.06, 0.06, 0.44, "L1", 2.6, 0.50),
+    ("focus-5",     -80.0, 3.55, 0.04, 0.06, 0.44, "L2", 2.6, 0.50),
+    ("focus-works",   0.0, 3.90, 0.02, 0.00, 0.50, "R1", 2.2, 0.70),
 ]
 WORKS_DRIFT = 1.10  # world +X drift while the works gallery slides in
 
@@ -139,6 +139,17 @@ def clean_old():
     return cam
 
 
+def tangent_basis(normal):
+    up = Vector((0.0, 0.0, 1.0))
+    t = up - normal * up.dot(normal)
+    if t.length < 1e-6:
+        t = Vector((0.0, 1.0, 0.0))
+    t.normalize()
+    b = normal.cross(t)
+    b.normalize()
+    return t, b
+
+
 def create_stickers():
     """Stick flat placeholder cards onto both cheeks (raycast the skin)."""
     img = bpy.data.images.load(STICKER_TEXTURE, check_existing=True)
@@ -186,29 +197,48 @@ def create_stickers():
         nrm = nrm.normalized()
         size = STICKER_SIZE * size_mul
 
+        # curved 10x10 patch, projected along the centre normal onto the skin
+        t, b = tangent_basis(nrm)
+        ca, sa = math.cos(math.radians(roll)), math.sin(math.radians(roll))
+        t2 = t * ca + b * sa
+        b2 = -t * sa + b * ca
+        n = 10
+        verts, uvs = [], []
+        for j in range(n + 1):
+            for i in range(n + 1):
+                u = i / n - 0.5
+                v = j / n - 0.5
+                probe = loc + t2 * (u * size) + b2 * (v * size)
+                ok, s_loc, s_nrm, _ = model.ray_cast(probe + nrm * 0.15, -nrm, distance=0.30)
+                if not ok:
+                    s_loc, s_nrm = probe, nrm
+                verts.append(s_loc + s_nrm.normalized() * STICKER_OFFSET)
+                uvs.append((i / n, j / n))
+        faces = []
+        for j in range(n):
+            for i in range(n):
+                a = j * (n + 1) + i
+                faces.append((a, a + 1, a + n + 2, a + n + 1))
+
         name = f"sticker-{key}"
         mesh = bpy.data.meshes.new(name)
-        mesh.from_pydata(
-            [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)],
-            [],
-            [(0, 1, 2, 3)],
-        )
+        mesh.from_pydata(verts, [], faces)
         mesh.update()
         uvl = mesh.uv_layers.new(name="UVMap")
-        for li, uv in enumerate([(0, 0), (1, 0), (1, 1), (0, 1)]):
-            uvl.data[li].uv = uv
+        li = 0
+        for f in faces:
+            for vi in f:
+                uvl.data[li].uv = uvs[vi]
+                li += 1
 
         obj = bpy.data.objects.new(name, mesh)
         obj.data.materials.append(mat)
         bpy.context.scene.collection.objects.link(obj)
-        obj.location = loc + nrm * STICKER_OFFSET
-        obj.rotation_mode = 'QUATERNION'
-        obj.rotation_quaternion = nrm.to_track_quat('Z', 'Y') @ Quaternion(
-            (0, 0, 1), math.radians(roll)
-        )
-        obj.scale = (size, size, size)
         obj["is_sticker"] = True
-        stickers[key] = {"obj": obj, "pos": obj.location.copy(), "normal": nrm}
+        if hasattr(obj, "visible_shadow"):
+            obj.visible_shadow = False
+        pos = loc + nrm * STICKER_OFFSET
+        stickers[key] = {"obj": obj, "pos": pos, "normal": nrm, "size": size}
         log(f"sticker {key}: surface=({loc.x:.3f},{loc.y:.3f},{loc.z:.3f}) size={size:.3f}")
     return stickers
 
@@ -234,10 +264,10 @@ def create_focus_empties(stickers):
     return objs
 
 
-def pose_camera(anchor, angle_deg, r, dz, shift, aim_dz):
+def pose_camera(angle_deg, r, dz, shift, aim_z):
     """Return (position, quaternion) for one pose. Model faces -Y."""
     a = math.radians(angle_deg)
-    target = anchor + Vector((0.0, 0.0, aim_dz))
+    target = Vector((0.0, 0.0, aim_z))
     pos = target + Vector((r * math.sin(a), -r * math.cos(a), dz))
     forward = (target - pos).normalized()
     up = Vector((0.0, 0.0, 1.0))
@@ -256,15 +286,13 @@ def bake_camera(cam, stickers):
     scene.frame_start = 0
     scene.frame_end = TOTAL_FRAMES
     scene.camera = cam
-    cam.data.lens = 50.0
+    cam.data.lens = 73.0    # -30% vertical FOV vs the previous 50mm
     cam.data.sensor_width = 36.0
     cam.data.sensor_fit = 'AUTO'
     cam.rotation_mode = 'QUATERNION'
     cam.animation_data_clear()
 
-    poses = [
-        pose_camera(stickers[p[6]]["pos"], p[1], p[2], p[3], p[4], p[5]) for p in POSES
-    ]
+    poses = [pose_camera(p[1], p[2], p[3], p[4], p[5]) for p in POSES]
 
     def sample(frame):
         """Analytic pose at a (float) frame."""
@@ -369,12 +397,51 @@ def export_glb(path):
         export_optimize_animation_size=False,
         export_lights=False,
         export_extras=True,             # dofBokeh / dofFocusRange on the focus anchors
+        # Draco keeps the original mesh but shrinks the download a lot
+        export_draco_mesh_compression_enable=True,
+        export_draco_mesh_compression_level=6,
+        export_draco_position_quantization=14,
+        export_draco_normal_quantization=10,
+        export_draco_texcoord_quantization=12,
         export_image_format='WEBP',
         export_image_quality=85,
         export_image_add_webp=False,
         export_image_webp_fallback=True,
     )
     log("exported", path, f"{os.path.getsize(path)/1e6:.2f} MB")
+
+
+def force_mask_alpha(path, material_name="StickerPlaceholder", cutoff=0.5):
+    """Blender exports the sticker as alphaMode BLEND; MASK avoids edge halos."""
+    import json
+    import struct
+
+    with open(path, "rb") as f:
+        data = f.read()
+    chunks = []
+    off = 12
+    while off < len(data):
+        clen, ctype = struct.unpack_from("<II", data, off)
+        chunks.append([ctype, data[off + 8:off + 8 + clen]])
+        off += 8 + clen
+    out = []
+    for ctype, payload in chunks:
+        if ctype == 0x4E4F534A:  # JSON
+            j = json.loads(payload.decode("utf-8"))
+            for m in j.get("materials", []):
+                if m.get("name") == material_name:
+                    m["alphaMode"] = "MASK"
+                    m["alphaCutoff"] = cutoff
+            raw = json.dumps(j, separators=(",", ":")).encode("utf-8")
+            raw += b" " * ((4 - len(raw) % 4) % 4)
+            out.append([ctype, raw])
+        else:
+            out.append([ctype, payload])
+    body = b"".join(struct.pack("<II", len(p), t) + p for t, p in out)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<III", 0x46546C67, 2, 12 + len(body)))
+        f.write(body)
+    log("patched alphaMode=MASK on", material_name)
 
 
 def main():
@@ -400,6 +467,7 @@ def main():
     bpy.ops.wm.save_as_mainfile(filepath=BLEND_OUT)
     log("saved", BLEND_OUT)
     export_glb(GLB_OUT)
+    force_mask_alpha(GLB_OUT)
     log("done")
 
 
