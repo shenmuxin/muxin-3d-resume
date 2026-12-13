@@ -11,3 +11,7 @@ deploy/
 # Blender 自动备份
 *.blend1
 *.blend2
+
+# Blender 源文件（几十 MB，本地保留即可，不入库；换模型时用 blender/ 下的脚本重新导出）
+blender/*.blend
+blender/*.backup
