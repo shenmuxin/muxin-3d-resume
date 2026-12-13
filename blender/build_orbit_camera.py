@@ -33,6 +33,12 @@ NODE_COUNT = 5
 TOTAL_FRAMES = (NODE_COUNT + 1) * FRAMES_PER_NODE + FRAMES_PER_NODE  # 350 = 0..350
 WORKS_HOLD = 300  # works pull-back finishes here, then lateral drift to TOTAL_FRAMES
 
+# ---- web payload budget --------------------------------------------------
+# GitHub Pages is slow from mainland China (~40 KB/s in testing), so keep the
+# glb small: decimate the ~290k-vert bust and cap textures at 1K.
+DECIMATE_RATIO = 0.25   # 1.0 = keep original mesh
+TEXTURE_MAX = 1024      # longest edge of exported textures
+
 # ---- camera choreography -------------------------------------------------
 # angle: degrees around the bust measured from the front (-Y), + = toward +X
 # r: orbit radius (bust is ~1.9 tall, 1.8 wide)
@@ -204,10 +210,18 @@ def iter_fcurves(action):
     return out
 
 
-def optimize_images(max_side=2048):
+def optimize_images():
+    max_side = TEXTURE_MAX
     for img in bpy.data.images:
-        if img.type != 'IMAGE' or not img.has_data:
+        if img.type != 'IMAGE':
             continue
+        # packed images are lazy: force them to load before reading .size
+        if not img.has_data:
+            try:
+                img.reload()
+            except Exception as e:
+                log(f"reload failed {img.name}: {e}")
+                continue
         w, h = img.size
         if w == 0 or h == 0:
             continue
@@ -215,6 +229,23 @@ def optimize_images(max_side=2048):
             s = max_side / float(max(w, h))
             img.scale(max(1, int(w * s)), max(1, int(h * s)))
             log(f"resize {img.name}: {w}x{h} -> {img.size[0]}x{img.size[1]}")
+
+
+def decimate_meshes(ratio):
+    if not ratio or ratio >= 1.0:
+        return
+    for o in bpy.context.scene.objects:
+        if o.type != 'MESH' or o.hide_render:
+            continue
+        if o.name.lower().startswith("sticker"):
+            continue
+        before = len(o.data.vertices)
+        bpy.context.view_layer.objects.active = o
+        mod = o.modifiers.new("OrbitDecimate", 'DECIMATE')
+        mod.ratio = ratio
+        mod.use_collapse_triangulate = True
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        log(f"decimate {o.name}: {before} -> {len(o.data.vertices)} verts")
 
 
 def export_glb(path):
@@ -258,6 +289,7 @@ def main():
 
     create_focus_empties()
     bake_camera(cam)
+    decimate_meshes(DECIMATE_RATIO)
     optimize_images()
 
     bpy.ops.wm.save_as_mainfile(filepath=BLEND_OUT)
